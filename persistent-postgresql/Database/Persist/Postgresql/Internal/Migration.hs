@@ -586,8 +586,8 @@ migrateEntityFromSchemaState overrides schemaState allDefs entity =
     newcols = filter (not . safeToRemove entity . cName) newcols'
     udspair = map udToPair udefs
 
-    uniques = flip concatMap udspair $ \(uname, ucols, uattrs) ->
-        [AlterTable name $ AddUniqueConstraint uname ucols uattrs]
+    uniques = flip concatMap udspair $ \(uname, ucols) ->
+        [AlterTable name $ AddUniqueConstraint uname ucols]
     references =
         mapMaybe
             ( \Column{cName, cReference} ->
@@ -673,7 +673,7 @@ data AlterColumn
 --
 -- @since 2.17.1.0
 data AlterTable
-    = AddUniqueConstraint ConstraintNameDB [FieldNameDB] [Attr]
+    = AddUniqueConstraint ConstraintNameDB [FieldNameDB]
     | DropConstraint ConstraintNameDB
     deriving (Show, Eq)
 
@@ -718,7 +718,7 @@ mayDefault def = case def of
 getAlters
     :: [EntityDef]
     -> EntityDef
-    -> ([Column], [(ConstraintNameDB, [FieldNameDB], [Attr])])
+    -> ([Column], [(ConstraintNameDB, [FieldNameDB])])
     -> ([Column], [(ConstraintNameDB, [FieldNameDB])])
     -> ([AlterColumn], [AlterTable])
 getAlters defs def (c1, u1) (c2, u2) =
@@ -733,15 +733,15 @@ getAlters defs def (c1, u1) (c2, u2) =
             alters ++ getAltersC news old'
 
     getAltersU
-        :: [(ConstraintNameDB, [FieldNameDB], [Attr])]
+        :: [(ConstraintNameDB, [FieldNameDB])]
         -> [(ConstraintNameDB, [FieldNameDB])]
         -> [AlterTable]
     getAltersU [] old =
         map DropConstraint $ filter (not . isManual) $ map fst old
-    getAltersU ((name, cols, attrs) : news) old =
+    getAltersU ((name, cols) : news) old =
         case lookup name old of
             Nothing ->
-                AddUniqueConstraint name cols attrs : getAltersU news old
+                AddUniqueConstraint name cols : getAltersU news old
             Just ocols ->
                 let
                     old' = filter (\(x, _) -> x /= name) old
@@ -759,7 +759,7 @@ getAlters defs def (c1, u1) (c2, u2) =
                         then getAltersU news old'
                         else
                             DropConstraint name
-                                : AddUniqueConstraint name cols attrs
+                                : AddUniqueConstraint name cols
                                 : getAltersU news old'
 
     -- Don't drop constraints which were manually added.
@@ -859,8 +859,8 @@ safeToRemove def (FieldNameDB colName) =
             _ ->
                 []
 
-udToPair :: UniqueDef -> (ConstraintNameDB, [FieldNameDB], [Attr])
-udToPair ud = (uniqueDBName ud, map snd $ NEL.toList $ uniqueFields ud, uniqueAttrs ud)
+udToPair :: UniqueDef -> (ConstraintNameDB, [FieldNameDB])
+udToPair ud = (uniqueDBName ud, map snd $ NEL.toList $ uniqueFields ud)
 
 -- | Get the references to be added to a table for the given column.
 getAddReference
@@ -925,6 +925,8 @@ escape s =
     go ('"' : xs) = "\"\"" ++ go xs
     go (x : xs) = x : go xs
 
+-- | Render a change with standard SQL null semantics for unique constraints.
+-- Use 'showAlterDbWith' for models that specify @!nullsNotDistinct@.
 showAlterDb :: AlterDB -> (Bool, Text)
 showAlterDb (AddTable name entityId nonIdCols) = (False, rawText)
   where
@@ -965,26 +967,59 @@ showAlterDb (AlterColumn t ac) =
     isUnsafe _ = False
 showAlterDb (AlterTable t at) = (False, showAlterTable t at)
 
+-- | Render structured changes using the models supplied to the migration.
+-- Use @map (showAlterDbWith defs)@ for a batch of changes. The model provides
+-- the null semantics that 'AddUniqueConstraint' does not store.
+--
+-- Changing only @!nullsNotDistinct@ on an existing constraint requires a
+-- separate migration. The planner compares constraint names and columns.
+--
+-- @since 2.14.4.0
+showAlterDbWith :: [EntityDef] -> AlterDB -> (Bool, Text)
+showAlterDbWith defs = render
+  where
+    renderTable = showAlterTableWith defs
+    render (AlterTable table change) = (False, renderTable table change)
+    render change = showAlterDb change
+
+-- | Render a table change with standard SQL null semantics for unique constraints.
+-- Use 'showAlterTableWith' for models that specify @!nullsNotDistinct@.
 showAlterTable :: EntityNameDB -> AlterTable -> Text
-showAlterTable table (AddUniqueConstraint cname cols attrs) =
-    T.concat
-        [ "ALTER TABLE "
-        , escapeE table
-        , " ADD CONSTRAINT "
-        , escapeC cname
-        , " UNIQUE"
-        , if "!nullsNotDistinct" `elem` attrs then " NULLS NOT DISTINCT" else ""
-        , "("
-        , T.intercalate "," $ map escapeF cols
-        , ")"
-        ]
-showAlterTable table (DropConstraint cname) =
-    T.concat
-        [ "ALTER TABLE "
-        , escapeE table
-        , " DROP CONSTRAINT "
-        , escapeC cname
-        ]
+showAlterTable = showAlterTableWith []
+
+-- | Like 'showAlterTable', honoring @!nullsNotDistinct@ on the supplied models.
+--
+-- @since 2.14.4.0
+showAlterTableWith :: [EntityDef] -> EntityNameDB -> AlterTable -> Text
+showAlterTableWith defs = render
+  where
+    nullsNotDistinct =
+        Set.fromList
+            [ (getEntityDBName def, uniqueDBName u)
+            | def <- defs
+            , u <- getEntityUniquesNoPrimaryKey def
+            , "!nullsNotDistinct" `elem` uniqueAttrs u
+            ]
+
+    render table (AddUniqueConstraint cname cols) =
+        T.concat
+            [ "ALTER TABLE "
+            , escapeE table
+            , " ADD CONSTRAINT "
+            , escapeC cname
+            , " UNIQUE"
+            , if Set.member (table, cname) nullsNotDistinct then " NULLS NOT DISTINCT" else ""
+            , "("
+            , T.intercalate "," $ map escapeF cols
+            , ")"
+            ]
+    render table (DropConstraint cname) =
+        T.concat
+            [ "ALTER TABLE "
+            , escapeE table
+            , " DROP CONSTRAINT "
+            , escapeC cname
+            ]
 
 showAlter :: EntityNameDB -> AlterColumn -> Text
 showAlter table (ChangeType c t extra) =

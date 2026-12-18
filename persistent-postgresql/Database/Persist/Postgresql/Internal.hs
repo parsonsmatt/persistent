@@ -23,7 +23,9 @@ module Database.Persist.Postgresql.Internal
     , showColumn
     , showAlter
     , showAlterDb
+    , showAlterDbWith
     , showAlterTable
+    , showAlterTableWith
     , getAddReference
     , udToPair
     , safeToRemove

@@ -6,6 +6,9 @@
   * Add support for `!nullsNotDistinct` attribute on unique constraints.
     This generates `UNIQUE NULLS NOT DISTINCT` constraints for PostgreSQL 15+,
     which treats NULL values as equal for uniqueness checks.
+    Use `showAlterDbWith defs` to render structured migrations with these
+    constraints. Changing only the flag on an existing constraint requires
+    a separate migration.
 
 # 2.14.3.0
 

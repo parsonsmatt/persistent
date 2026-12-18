@@ -12,6 +12,7 @@
 {-# LANGUAGE TemplateHaskell #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
 
 module NullsNotDistinctTest where
@@ -92,34 +93,50 @@ specs :: Spec
 specs = describe "NULLS NOT DISTINCT support" $ do
     let
         runDb = runConnAssert
+        ordinarySql =
+            "ALTER TABLE \"standard_unique\" ADD CONSTRAINT \"unique_standard_email\" UNIQUE(\"name\",\"email\")"
+        nndSql =
+            "ALTER TABLE \"nulls_not_distinct_unique\" ADD CONSTRAINT \"unique_n_n_d_email\" UNIQUE NULLS NOT DISTINCT(\"name\",\"email\")"
 
-    it "generates correct SQL for NULLS NOT DISTINCT constraint" $ do
+    it "renders a mix of ordinary and NULLS NOT DISTINCT unique constraints" $ do
         let
-            alterWithNND =
+            ordinary = entityDef (Nothing :: Maybe StandardUnique)
+            optedIn = entityDef (Nothing :: Maybe NullsNotDistinctUnique)
+            defs = [ordinary, optedIn]
+            render = showAlterDbWith defs
+            changes = concatMap (mockMigrateStructured emptyBackendSpecificOverrides defs) defs
+            uniqueChanges = [a | a@(AlterTable _ (AddUniqueConstraint _ _)) <- changes]
+
+        map render uniqueChanges
+            `Hspec.shouldBe` [(False, ordinarySql), (False, nndSql)]
+
+    it "scopes null semantics to the named constraint on the target table" $ do
+        let
+            def = entityDef (Nothing :: Maybe NullsNotDistinctUnique)
+            table = getEntityDBName def
+            add name =
                 AddUniqueConstraint
-                    (ConstraintNameDB "unique_nnd_email")
+                    (ConstraintNameDB name)
                     [FieldNameDB "name", FieldNameDB "email"]
-                    ["!nullsNotDistinct"]
+            render = showAlterTableWith [def]
+            optedIn = add "unique_n_n_d_email"
+            other = add "another_key"
+            otherTable = EntityNameDB "another_table"
 
-        let
-            alterWithoutNND =
-                AddUniqueConstraint
-                    (ConstraintNameDB "unique_standard_email")
-                    [FieldNameDB "name", FieldNameDB "email"]
-                    ["!force"]
+        render otherTable optedIn `Hspec.shouldBe` showAlterTable otherTable optedIn
+        render table other `Hspec.shouldBe` showAlterTable table other
+        showAlterDb (AlterTable table optedIn)
+            `Hspec.shouldBe` ( False
+                             , "ALTER TABLE \"nulls_not_distinct_unique\" ADD CONSTRAINT \"unique_n_n_d_email\" UNIQUE(\"name\",\"email\")"
+                             )
 
+    it "keeps the two-argument constructor and the original column pair" $ do
         let
-            tableName = EntityNameDB "test_table"
-        let
-            sqlWithNND = showAlterTable tableName alterWithNND
-        let
-            sqlWithoutNND = showAlterTable tableName alterWithoutNND
+            def = entityDef (Nothing :: Maybe NullsNotDistinctUnique)
+            pairs = map udToPair (getEntityUniquesNoPrimaryKey def)
+            (_, adds) = getAlters [def] def ([], pairs) ([], [])
 
-        sqlWithNND
-            `Hspec.shouldBe` "ALTER TABLE \"test_table\" ADD CONSTRAINT \"unique_nnd_email\" UNIQUE NULLS NOT DISTINCT(\"name\",\"email\")"
-
-        sqlWithoutNND
-            `Hspec.shouldBe` "ALTER TABLE \"test_table\" ADD CONSTRAINT \"unique_standard_email\" UNIQUE(\"name\",\"email\")"
+        adds `Hspec.shouldBe` map (uncurry AddUniqueConstraint) pairs
 
     describe "runtime behavior" $ do
         it "standard unique allows multiple NULLs" $ do
@@ -232,6 +249,17 @@ specs = describe "NULLS NOT DISTINCT support" $ do
                                 Nothing ->
                                     Hspec.expectationFailure
                                         "getBy should find NULL values when !nullsNotDistinct is set"
+
+                    it "recreates a missing NULLS NOT DISTINCT constraint only once" $
+                        runDb $ do
+                            rawExecute
+                                "ALTER TABLE nulls_not_distinct_unique DROP CONSTRAINT unique_n_n_d_email"
+                                []
+                            applied <- runMigrationSilent nullsNotDistinctMigrate
+                            remaining <- getMigration nullsNotDistinctMigrate
+                            liftIO $ do
+                                applied `Hspec.shouldBe` [nndSql]
+                                remaining `Hspec.shouldBe` []
 
                     it "migration generates a NULLS NOT DISTINCT constraint" $
                         runDb $ do

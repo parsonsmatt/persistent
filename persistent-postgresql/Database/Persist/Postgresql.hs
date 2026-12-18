@@ -689,7 +689,7 @@ migrate'
     -> EntityDef
     -> IO (Either [Text] CautiousMigration)
 migrate' overrides allDefs getter entity =
-    fmap (fmap $ map showAlterDb) $
+    fmap (fmap $ map (showAlterDbWith [entity])) $
         migrateStructured overrides allDefs getter entity
 
 -- | Get the SQL string for the table that a PersistEntity represents.
@@ -830,7 +830,7 @@ mockMigrate
     -> EntityDef
     -> IO (Either [Text] [(Bool, Text)])
 mockMigrate overrides allDefs _ entity =
-    fmap (fmap $ map showAlterDb) $
+    fmap (fmap $ map (showAlterDbWith [entity])) $
         return $
             Right $
                 mockMigrateStructured overrides allDefs entity
